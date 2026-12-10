@@ -1,18 +1,21 @@
+#include <errno.h>
 #include <fcntl.h>
-#include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
 #include "esp_err.h"
 #include "esp_log.h"
-
+#include "esp_video_device.h"
 #include "esp_video_init.h"
 
 #include "board_pins.h"
 #include "linux/videodev2.h"
-#include "sys/ioctl.h"
+
+#define BUFFER_COUNT 2
+
+static const char *TAG = "CAM";
 
 void app_main(void) {
   int fd;
@@ -41,52 +44,54 @@ void app_main(void) {
   // start the camera
   // will register /dev/video0 for the MIPI camera
   ESP_ERROR_CHECK(esp_video_init(&cfg));
-  ESP_LOGI("CAM", "video init ok");
+  ESP_LOGI(TAG, "video init ok");
 
   // so next step would be to open /dev/video0
   // and see if we can read frame data from there
-  fd = open("/dev/video0", O_RDONLY);
+  fd = open(ESP_VIDEO_MIPI_CSI_DEVICE_NAME, O_RDONLY);
   if (fd < 0) {
-    ESP_LOGE("CAM", "failed to open device");
+    ESP_LOGE(TAG, "failed to open device: %s (%d)", strerror(errno), errno);
     return;
-    // return ESP_FAIL;
   }
 
-  // set the format
-  // my camera can output yuv420 and that is what the
-  // h.264 hardware encoder expects as input
-  struct v4l2_format fmt;
-  memset(&fmt, 0, sizeof(fmt));
-  fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-  fmt.fmt.pix.height = 800;
-  fmt.fmt.pix.width = 800;
+  // sensor size comes from menuconfig. the ISP defaults to RGB565,
+  // so ask it for the YUV420 layout the h.264 encoder expects
+  struct v4l2_format fmt = {
+      .type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
+  };
+  if (ioctl(fd, VIDIOC_G_FMT, &fmt) != 0) {
+    ESP_LOGE(TAG, "failed to get format: %s (%d)", strerror(errno), errno);
+    close(fd);
+    return;
+  }
+
   fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_YUV420;
   if (ioctl(fd, VIDIOC_S_FMT, &fmt) != 0) {
-    ESP_LOGE("CAM", "failed to set format");
+    ESP_LOGE(TAG, "failed to set format: %s (%d)", strerror(errno), errno);
+    close(fd);
     return;
-    // return ESP_FAIL;
   }
 
-  uint8_t *buffer[2];
+  uint8_t *buffer[BUFFER_COUNT];
   struct v4l2_requestbuffers req;
 
   // request buffers
   // request empty memory to fill frames with
   memset(&req, 0, sizeof(req));
-  req.count = 2;
+  req.count = BUFFER_COUNT;
   req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
   req.memory = V4L2_MEMORY_MMAP;
 
   if (ioctl(fd, VIDIOC_REQBUFS, &req) != 0) {
-    ESP_LOGE("CAM", "failed to request buffers");
+    ESP_LOGE(TAG, "failed to request buffers: %s (%d)", strerror(errno), errno);
+    close(fd);
     return;
-    // return ESP_FAIL;
   }
 
-  // driver may adjust the count; we only have room for 2 pointers
-  if (req.count > 2) {
-    ESP_LOGE("CAM", "driver gave %lu buffers, expected at most 2",
-             (unsigned long)req.count);
+  // driver may adjust the count; we only have room for BUFFER_COUNT pointers
+  if (req.count > BUFFER_COUNT) {
+    ESP_LOGE(TAG, "driver gave %lu buffers, expected at most %d",
+             (unsigned long)req.count, BUFFER_COUNT);
     close(fd);
     return;
   }
@@ -101,23 +106,23 @@ void app_main(void) {
     buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     buf.memory = V4L2_MEMORY_MMAP;
     if (ioctl(fd, VIDIOC_QUERYBUF, &buf) != 0) {
-      ESP_LOGE("CAM", "failed to query buffers");
+      ESP_LOGE(TAG, "failed to query buffers: %s (%d)", strerror(errno), errno);
+      close(fd);
       return;
-      // return ESP_FAIL;
     }
 
     // map this buffer's driver memory into our address space
     buffer[i] = (uint8_t *)mmap(NULL, buf.length, PROT_READ | PROT_WRITE,
                                 MAP_SHARED, fd, buf.m.offset);
     if (buffer[i] == MAP_FAILED) {
-      ESP_LOGE("CAM", "failed to mmap buffer %d", i);
+      ESP_LOGE(TAG, "failed to mmap buffer %d: %s (%d)", i, strerror(errno), errno);
       close(fd);
       return;
     }
 
     // hand the empty buffer to the driver so the camera can fill it
     if (ioctl(fd, VIDIOC_QBUF, &buf) != 0) {
-      ESP_LOGE("CAM", "failed to queue buffer %d", i);
+      ESP_LOGE(TAG, "failed to queue buffer %d: %s (%d)", i, strerror(errno), errno);
       close(fd);
       return;
     }
@@ -127,10 +132,9 @@ void app_main(void) {
   // tell the camera to start filling the buffers we queued
   int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
   if (ioctl(fd, VIDIOC_STREAMON, &type) != 0) {
-    ESP_LOGE("CAM", "failed to start stream");
+    ESP_LOGE(TAG, "failed to start stream: %s (%d)", strerror(errno), errno);
     close(fd);
     return;
-    // return ESP_FAIL;
   }
 
   // capture loop
@@ -147,27 +151,41 @@ void app_main(void) {
     // dequeue a frame
     // waits here until the camera has a full frame for us
     if (ioctl(fd, VIDIOC_DQBUF, &buf) != 0) {
-      ESP_LOGE("CAM", "failed to dequeue frame");
+      ESP_LOGE(TAG, "failed to dequeue frame: %s (%d)", strerror(errno), errno);
       break;
     }
 
-    // log the frame
-    // only every 50th so we don't flood the serial monitor
-    frames++;
-    if (frames % 50 == 0) {
-      ESP_LOGI("CAM", "frame %lu: buf %lu, %lu bytes, first byte %u",
-               (unsigned long)frames, (unsigned long)buf.index,
-               (unsigned long)buf.bytesused, buffer[buf.index][0]);
+    if (buf.index >= BUFFER_COUNT) {
+      ESP_LOGE(TAG, "unexpected buffer index %lu", (unsigned long)buf.index);
+      break;
+    }
+
+    // an error frame still has to be requeued below
+    if ((buf.flags & V4L2_BUF_FLAG_DONE) && buf.bytesused > 0) {
+      frames++;
+      // only every 50th so we don't flood the serial monitor
+      if (frames % 50 == 0) {
+        ESP_LOGI(TAG, "frame %lu: buf %lu, %lu bytes, first byte %u",
+                 (unsigned long)frames, (unsigned long)buf.index,
+                 (unsigned long)buf.bytesused, buffer[buf.index][0]);
+      }
+    } else if (buf.flags & V4L2_BUF_FLAG_ERROR) {
+      ESP_LOGW(TAG, "frame error on buf %lu, skipping",
+               (unsigned long)buf.index);
     }
 
     // requeue the buffer
     // hand it back to the driver so the camera can reuse it
     if (ioctl(fd, VIDIOC_QBUF, &buf) != 0) {
-      ESP_LOGE("CAM", "failed to requeue frame");
+      ESP_LOGE(TAG, "failed to requeue frame: %s (%d)", strerror(errno), errno);
       break;
     }
   }
 
-  // done with the device
+  // close() does not stop the sensor or the CSI controller
+  if (ioctl(fd, VIDIOC_STREAMOFF, &type) != 0) {
+    ESP_LOGE(TAG, "failed to stop stream: %s (%d)", strerror(errno), errno);
+  }
+
   close(fd);
 }
