@@ -17,60 +17,84 @@
 
 static const char *TAG = "CAM";
 
+static esp_err_t init_device(void) {
+    // camera serial interface config
+    // this is the MIPI camera port on the dev board (esp32p4nano)
+    // and other RaspberryPi devices
+    const esp_video_init_csi_config_t csi = {
+        .sccb_config =
+            {
+                .init_sccb = true,
+                .i2c_config =
+                    {
+                        .port = CAM_I2C_PORT,
+                        .scl_pin = CAM_I2C_SCL,
+                        .sda_pin = CAM_I2C_SDA,
+                    },
+                .freq = 100000,
+            },
+        .reset_pin = CAM_RESET_PIN,
+        .pwdn_pin = CAM_PWDN_PIN,
+    };
+
+    const esp_video_init_config_t cfg = {.csi = &csi};
+
+    // start the camera
+    // will register /dev/video0 for the MIPI camera
+    esp_err_t err = esp_video_init(&cfg);
+    return err;
+}
+
+static esp_err_t open_device(int *fd) {
+    *fd = open(ESP_VIDEO_MIPI_CSI_DEVICE_NAME, O_RDONLY);
+    if (*fd < 0) {
+      ESP_LOGE(TAG, "failed to open device: %s (%d)", strerror(errno), errno);
+      return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+static esp_err_t set_fmt(int fd) {
+    // sensor size comes from menuconfig. the ISP defaults to RGB565,
+    // so ask it for the YUV420 layout the h.264 encoder expects
+    struct v4l2_format fmt = {
+        .type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
+    };
+    if (ioctl(fd, VIDIOC_G_FMT, &fmt) != 0) {
+      ESP_LOGE(TAG, "failed to get format: %s (%d)", strerror(errno), errno);
+      return ESP_FAIL;
+    }
+
+    // attempt to set the format
+    fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_YUV420;
+    if (ioctl(fd, VIDIOC_S_FMT, &fmt) != 0) {
+      ESP_LOGE(TAG, "failed to set format: %s (%d)", strerror(errno), errno);
+      return ESP_FAIL;
+    }
+
+    // if the change didn't take
+    if (fmt.fmt.pix.pixelformat != V4L2_PIX_FMT_YUV420) {
+      uint32_t pix = fmt.fmt.pix.pixelformat;
+      ESP_LOGE(TAG, "driver kept format %c%c%c%c",
+               (char)(pix & 0xff), (char)((pix >> 8) & 0xff),
+               (char)((pix >> 16) & 0xff), (char)((pix >> 24) & 0xff));
+      return ESP_FAIL;
+    }
+
+    return ESP_OK;
+}
+
 void app_main(void) {
   int fd;
 
-  // camera serial interface config
-  // this is the MIPI camera port on the dev board (esp32p4nano)
-  // and other RaspberryPi devices
-  const esp_video_init_csi_config_t csi = {
-      .sccb_config =
-          {
-              .init_sccb = true,
-              .i2c_config =
-                  {
-                      .port = CAM_I2C_PORT,
-                      .scl_pin = CAM_I2C_SCL,
-                      .sda_pin = CAM_I2C_SDA,
-                  },
-              .freq = 100000,
-          },
-      .reset_pin = CAM_RESET_PIN,
-      .pwdn_pin = CAM_PWDN_PIN,
-  };
-
-  const esp_video_init_config_t cfg = {.csi = &csi};
-
-  // start the camera
-  // will register /dev/video0 for the MIPI camera
-  ESP_ERROR_CHECK(esp_video_init(&cfg));
-  ESP_LOGI(TAG, "video init ok");
-
+  ESP_ERROR_CHECK(init_device());
   // so next step would be to open /dev/video0
   // and see if we can read frame data from there
-  fd = open(ESP_VIDEO_MIPI_CSI_DEVICE_NAME, O_RDONLY);
-  if (fd < 0) {
-    ESP_LOGE(TAG, "failed to open device: %s (%d)", strerror(errno), errno);
-    return;
-  }
+  ESP_ERROR_CHECK(open_device(&fd));
 
-  // sensor size comes from menuconfig. the ISP defaults to RGB565,
-  // so ask it for the YUV420 layout the h.264 encoder expects
-  struct v4l2_format fmt = {
-      .type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
-  };
-  if (ioctl(fd, VIDIOC_G_FMT, &fmt) != 0) {
-    ESP_LOGE(TAG, "failed to get format: %s (%d)", strerror(errno), errno);
-    close(fd);
-    return;
-  }
-
-  fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_YUV420;
-  if (ioctl(fd, VIDIOC_S_FMT, &fmt) != 0) {
-    ESP_LOGE(TAG, "failed to set format: %s (%d)", strerror(errno), errno);
-    close(fd);
-    return;
-  }
+  // set the format from raw8 or raw10 to yuv420
+  // so h.264 can ingest
+  ESP_ERROR_CHECK(set_fmt(fd));
 
   uint8_t *buffer[BUFFER_COUNT];
   struct v4l2_requestbuffers req;
