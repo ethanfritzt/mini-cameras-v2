@@ -1,4 +1,4 @@
 dependencies:
   idf: ">=5.3"
   esp_video:
-    version: ">=0.1.0"
+    version: "^2.6.0"
