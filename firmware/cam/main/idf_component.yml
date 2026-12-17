@@ -1,4 +1,6 @@
 dependencies:
-  idf: ">=5.3"
+  idf: '>=5.3'
   esp_video:
-    version: "^2.6.0"
+    version: ^2.6.0
+  espressif/esp_wifi_remote: '*'
+  espressif/esp_hosted: '*'

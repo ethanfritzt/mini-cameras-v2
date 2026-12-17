@@ -1,0 +1,14 @@
+menu "WiFi Setup"
+
+    config ESP_WIFI_SSID
+        string "SSID"
+        default "Enter SSID"
+        help
+            The SSID is the dsicoverable name that you gave your router
+
+    config ESP_WIFI_PASS
+        string "Password"
+        default "Enter password"
+        help
+            WiFi password you use to connect to the internet
+endmenu
