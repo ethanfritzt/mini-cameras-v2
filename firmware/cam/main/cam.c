@@ -1,4 +1,5 @@
 #include "board_pins.h"
+#include "cc.h"
 #include "esp_err.h"
 #include "esp_event.h"
 #include "esp_log.h"
@@ -14,6 +15,7 @@
 #include "freertos/idf_additions.h"
 #include "freertos/task.h"
 #include "linux/videodev2.h"
+#include "lwip/netdb.h"
 #include "lwip/sockets.h"
 #include "nvs_flash.h"
 
@@ -28,6 +30,10 @@
 #define BUFFER_COUNT 2
 
 static const char *TAG = "CAM";
+
+static uint16_t rtp_seq;
+static uint32_t rtp_ts;
+static uint32_t rtp_ssrc = 0x12345678;
 
 // event group
 // used to signal when we are connected to wifi
@@ -290,6 +296,7 @@ static esp_err_t encode_frame(int enc_fd, uint8_t *yuv, uint32_t yuv_size, uint8
   }
 
   // annex-b start code, otherwise this isn't a bitstream we can use
+  // annex-b lets a decoder know where an h.264 NAL unit begins for its parser
   int start = 0;
   if (out.bytesused >= 4 && h264[0] == 0 && h264[1] == 0 && h264[2] == 0 && h264[3] == 1) {
     start = 1;
@@ -382,20 +389,96 @@ static esp_err_t setup_capture_buffers(int fd, uint8_t *buffer[BUFFER_COUNT]) {
   return ESP_OK;
 }
 
-void send_video_data(int sockfd, uint8_t *data, int len) {
-  send(sockfd, data, len, 0);
+void write_rtp_header(uint8_t *payload, int marker) {
+  // verison 2
+  payload[0] = 0x80;
+  payload[1] = (marker ? 0x80 : 0) | 0x60;
+
+  uint16_t seq = htons(rtp_seq++);
+  memcpy(payload + 2, &seq, 2);
+
+  uint32_t ts = htonl(rtp_ts);
+  memcpy(payload + 4, &ts, 4);
+
+  uint32_t ssrc = htonl(rtp_ssrc);
+  memcpy(payload + 8, &ssrc, 4);
+}
+
+// sends h264 data
+// over RTP
+void send_h264(int sockfd, uint8_t *data, int len) {
+  int MAX_PAYLOAD = 1400;
+
+  // skip annex-b start code so data[0] is the nal header
+  if (len >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 1) {
+    data += 4;
+    len -= 4;
+  } else if (len >= 3 && data[0] == 0 && data[1] == 0 && data[2] == 1) {
+    data += 3;
+    len -= 3;
+  }
+  uint8_t nal_header = data[0]; // first byte after annex-b start code
+
+  // the body is everything after the nal header
+  uint8_t *body = data + 1;
+
+  // if the data is less than 1400 bytes then
+  // we can just send the data
+  if (len <= 1400) {
+    uint8_t packet[len + 12];
+    write_rtp_header(packet, 1);
+    memcpy(packet + 12, data, len + 12);
+    send(sockfd, packet, len + 12, 0);
+    return;
+  }
+
+  // first bit is the header and we skip it to get the body
+  // this will align the length with the body by substracting the header bit
+  len -= 1;
+
+  // otherwise start fragmenting into FU-A
+  int offset = 0;
+  while (offset < len) {
+    // length of the fragmented payload
+    int payload_size = len - offset;
+
+    // cap the size if we try to send something bigger
+    if (payload_size > MAX_PAYLOAD - 2) {
+      payload_size = MAX_PAYLOAD - 2;
+    }
+
+    int start = offset == 0;
+    int end   = (offset + payload_size) == len;
+
+    uint8_t payload[MAX_PAYLOAD];
+    payload[0] = (nal_header & 0xE0) | 28;
+    payload[1] = (start ? 0x80 : 0) | (end ? 0x40 : 0) | (nal_header & 0x1F);
+    memcpy(payload + 2, body + offset, payload_size);
+
+    // prepend rtp header
+    int     RTP_HEADER = 12;
+    uint8_t packet[RTP_HEADER + 2 + payload_size];
+
+    write_rtp_header(packet, (offset + payload_size == len) ? 1 : 0);
+
+    memcpy(packet + 12, payload, 2 + payload_size);
+    // send data
+    send(sockfd, packet, RTP_HEADER + 2 + payload_size, 0);
+
+    offset += payload_size;
+  }
 }
 
 static esp_err_t capture_stream(int fd, uint8_t *buffer[BUFFER_COUNT]) {
   // open socket to send video data
-  int sockfd = socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
+  int sockfd = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
 
   // connect to server through socket
   // for now we are just sending to my local machine for testing
   struct sockaddr_in s;
-  inet_pton(AF_INET, "192.168.1.193", &s.sin_addr);
+  inet_pton(AF_INET, "192.168.1.167", &s.sin_addr);
   s.sin_family = AF_INET;
-  s.sin_port   = htons(5000);
+  s.sin_port   = htons(5002);
   int err      = connect(sockfd, (struct sockaddr *)&s, sizeof(s));
 
   if (err < 0) {
@@ -460,43 +543,50 @@ static esp_err_t capture_stream(int fd, uint8_t *buffer[BUFFER_COUNT]) {
     }
 
     // an error frame still has to be requeued below
-    if ((buf.flags & V4L2_BUF_FLAG_DONE) && buf.bytesused > 0) {
+    int       have_frame = (buf.flags & V4L2_BUF_FLAG_DONE) && buf.bytesused > 0;
+    esp_err_t enc_err    = ESP_OK;
+    uint32_t  h264_size  = 0;
+    if (have_frame) {
       frames++;
-      uint32_t h264_size = 0;
       // a bad bitstream comes back and we try the next frame.
       // if the encoder kept this one, stop and reboot below
-      esp_err_t enc_err = encode_frame(enc_fd, buffer[buf.index], buf.bytesused, h264, &h264_size);
-      if (enc_err == ESP_OK) {
-        bad_encodes = 0;
-
-        send_video_data(sockfd, h264, h264_size);
-
-        // first frame, then only every 50th so we don't flood the serial monitor
-        if (frames == 1 || frames % 50 == 0) {
-          uint8_t b[5];
-          memset(b, 0, sizeof(b));
-          memcpy(b, h264, h264_size < sizeof(b) ? h264_size : sizeof(b));
-          ESP_LOGI(TAG, "frame %lu: yuv %lu bytes -> h264 %lu bytes, %02x %02x %02x %02x %02x",
-                   (unsigned long)frames, (unsigned long)buf.bytesused, (unsigned long)h264_size,
-                   b[0], b[1], b[2], b[3], b[4]);
-        }
-      } else if (enc_err == ESP_FAIL) {
-        bad_encodes++;
-        if (bad_encodes >= 5) {
-          ESP_LOGE(TAG, "encoder failed 5 frames in a row");
-          break;
-        }
-      } else {
-        break;
-      }
+      enc_err = encode_frame(enc_fd, buffer[buf.index], buf.bytesused, h264, &h264_size);
     } else if (buf.flags & V4L2_BUF_FLAG_ERROR) {
       ESP_LOGW(TAG, "frame error on buf %lu, skipping", (unsigned long)buf.index);
     }
 
-    // requeue the buffer
-    // hand it back to the driver so the camera can reuse it
+    // hand the sensor its buffer back before the udp burst.
+    // holding it across the send stalls the camera and the picture stutters.
     if (ioctl(fd, VIDIOC_QBUF, &buf) != 0) {
       ESP_LOGE(TAG, "failed to requeue frame: %s (%d)", strerror(errno), errno);
+      break;
+    }
+
+    if (!have_frame) {
+      continue;
+    }
+
+    if (enc_err == ESP_OK) {
+      bad_encodes = 0;
+
+      send_h264(sockfd, h264, h264_size);
+
+      // first frame, then only every 50th so we don't flood the serial monitor
+      if (frames == 1 || frames % 50 == 0) {
+        uint8_t b[5];
+        memset(b, 0, sizeof(b));
+        memcpy(b, h264, h264_size < sizeof(b) ? h264_size : sizeof(b));
+        ESP_LOGI(TAG, "frame %lu: yuv %lu bytes -> h264 %lu bytes, %02x %02x %02x %02x %02x",
+                 (unsigned long)frames, (unsigned long)buf.bytesused, (unsigned long)h264_size,
+                 b[0], b[1], b[2], b[3], b[4]);
+      }
+    } else if (enc_err == ESP_FAIL) {
+      bad_encodes++;
+      if (bad_encodes >= 5) {
+        ESP_LOGE(TAG, "encoder failed 5 frames in a row");
+        break;
+      }
+    } else {
       break;
     }
   }
