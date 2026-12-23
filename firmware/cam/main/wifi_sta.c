@@ -22,8 +22,15 @@ static void event_handler(void *arg, esp_event_base_t event_base, int32_t event_
   if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
     esp_wifi_connect();
   } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
+    // lets retry - turn off and on again?
+    // probably not the best soltion long term
+    // but it works
+    ESP_LOGI(TAG, "retrying wifi connection");
+    esp_wifi_stop();
+    esp_wifi_start();
+    esp_wifi_connect();
+
     xEventGroupSetBits(s_wifi_event_group, WIFI_FAIL_BIT);
-    ESP_LOGI(TAG, "connect to the AP fail");
   } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
     ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
     ESP_LOGI(TAG, "got ip:" IPSTR, IP2STR(&event->ip_info.ip));
@@ -90,6 +97,9 @@ void wifi_init_sta() {
    * actually happened. */
   if (bits & WIFI_CONNECTED_BIT) {
     ESP_LOGI(TAG, "connected to ap");
+
+    // set wifi power save mode
+    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
   } else if (bits & WIFI_FAIL_BIT) {
     ESP_LOGI(TAG, "Failed to connect to ap");
   } else {

@@ -26,23 +26,15 @@ static void write_rtp_header(uint8_t *payload, int marker, uint16_t *seq, uint32
   memcpy(payload + 8, &ss, 4);
 }
 
-// sends h264 data
-// over RTP
-void send_h264(int sockfd, uint8_t *data, int len, uint16_t *seq, uint32_t *timestamp,
-               uint32_t *ssrc) {
-  int MAX_PAYLOAD = 1400;
-  int RTP_HEADER  = 12;
-
-  // skip annex-b start code so data[0] is the nal header
-  // annex-b has either a 3 or 4 byte sequence
-  if (len >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 1) {
-    data += 4;
-    len -= 4;
-  } else if (len >= 3 && data[0] == 0 && data[1] == 0 && data[2] == 1) {
-    data += 3;
-    len -= 3;
+static void send_nal(uint8_t *data, int len, int sockfd, uint16_t *seq, uint32_t *timestamp,
+                     uint32_t *ssrc, int last_nal) {
+  if (len <= 0) {
+    return;
   }
-  uint8_t nal_header = data[0]; // first byte after annex-b start code
+
+  int     MAX_PAYLOAD = 1400;
+  int     RTP_HEADER  = 12;
+  uint8_t nal_header  = data[0]; // first byte after annex-b start code
 
   // the body is everything after the nal header
   uint8_t *body = data + 1;
@@ -51,7 +43,7 @@ void send_h264(int sockfd, uint8_t *data, int len, uint16_t *seq, uint32_t *time
   // we can just send the data
   if (len <= MAX_PAYLOAD) {
     uint8_t packet[len + RTP_HEADER];
-    write_rtp_header(packet, 1, seq, *timestamp, *ssrc);
+    write_rtp_header(packet, last_nal, seq, *timestamp, *ssrc);
     memcpy(packet + RTP_HEADER, data, len);
     send(sockfd, packet, len + RTP_HEADER, 0);
     return;
@@ -86,7 +78,7 @@ void send_h264(int sockfd, uint8_t *data, int len, uint16_t *seq, uint32_t *time
     // prepend rtp header
     uint8_t packet[RTP_HEADER + 2 + payload_size];
 
-    write_rtp_header(packet, (offset + payload_size == len) ? 1 : 0, seq, *timestamp, *ssrc);
+    write_rtp_header(packet, (last_nal && end ? 1 : 0), seq, *timestamp, *ssrc);
 
     memcpy(packet + RTP_HEADER, payload, 2 + payload_size);
     // send data
@@ -94,6 +86,39 @@ void send_h264(int sockfd, uint8_t *data, int len, uint16_t *seq, uint32_t *time
 
     offset += payload_size;
   }
-  *timestamp +=
-      (90000 / 30); // RFC 6184 requires 90 kHz timestamp clock and we have output set at 30 FPS
+}
+
+// sends h264 data
+// over RTP
+void send_h264(int sockfd, uint8_t *data, int len, uint16_t *seq, uint32_t *timestamp,
+               uint32_t *ssrc) {
+
+  int counter   = 0;
+  int nal_start = -1;
+  for (int i = 0; i < len; i++) {
+    if (data[i] == 0) {
+      counter++;
+      continue;
+    }
+
+    if (data[i] == 1 && counter >= 2) {
+      if (nal_start >= 0) {
+        int nal_end = i - counter;
+        int nal_len = nal_end - nal_start;
+        send_nal(data + nal_start, nal_len, sockfd, seq, timestamp, ssrc, 0);
+      }
+
+      // we have found annex-b
+      // this would be the NAL immediatley after
+      // and reset the counter
+      nal_start = i + 1;
+      counter   = 0;
+      continue;
+    }
+
+    counter = 0;
+  }
+  if (nal_start >= 0 && nal_start < len) {
+    send_nal(data + nal_start, len - nal_start, sockfd, seq, timestamp, ssrc, 1);
+  }
 }

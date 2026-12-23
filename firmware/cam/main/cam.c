@@ -4,6 +4,7 @@
 #include "esp_err.h"
 #include "esp_log.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include "esp_video_ioctl.h"
 #include "freertos/idf_additions.h"
 #include "freertos/task.h"
@@ -19,7 +20,7 @@
 #include <sys/time.h>
 #include <unistd.h>
 
-#define BUFFER_COUNT 2
+#define BUFFER_COUNT 4
 
 static const char *TAG = "CAM";
 
@@ -117,7 +118,6 @@ static esp_err_t setup_capture_buffers(int fd, uint8_t *buffer[BUFFER_COUNT]) {
 
 static esp_err_t capture_stream(int fd, uint8_t *buffer[BUFFER_COUNT]) {
   static uint16_t seq;
-  static uint32_t timestamp;
   static uint32_t ssrc = 0x12345678;
 
   // open socket to send video data
@@ -182,10 +182,12 @@ static esp_err_t capture_stream(int fd, uint8_t *buffer[BUFFER_COUNT]) {
 
     // dequeue a frame
     // waits here until the camera has a full frame for us
+    int64_t capture_us = 0;
     if (ioctl(fd, VIDIOC_DQBUF, &buf) != 0) {
       ESP_LOGE(TAG, "failed to dequeue frame: %s (%d)", strerror(errno), errno);
       break;
     }
+    capture_us = esp_timer_get_time();
 
     if (buf.index >= BUFFER_COUNT) {
       ESP_LOGE(TAG, "unexpected buffer index %lu", (unsigned long)buf.index);
@@ -219,17 +221,12 @@ static esp_err_t capture_stream(int fd, uint8_t *buffer[BUFFER_COUNT]) {
     if (enc_err == ESP_OK) {
       bad_encodes = 0;
 
-      send_h264(sockfd, h264, h264_size, &seq, &timestamp, &ssrc);
+      // get the timestamp
+      uint32_t frame_ts = (uint32_t)(capture_us * 90000LL / 1000000LL);
 
-      // first frame, then only every 50th so we don't flood the serial monitor
-      if (frames == 1 || frames % 50 == 0) {
-        uint8_t b[5];
-        memset(b, 0, sizeof(b));
-        memcpy(b, h264, h264_size < sizeof(b) ? h264_size : sizeof(b));
-        ESP_LOGI(TAG, "frame %lu: yuv %lu bytes -> h264 %lu bytes, %02x %02x %02x %02x %02x",
-                 (unsigned long)frames, (unsigned long)buf.bytesused, (unsigned long)h264_size,
-                 b[0], b[1], b[2], b[3], b[4]);
-      }
+      // start sending frames
+      send_h264(sockfd, h264, h264_size, &seq, &frame_ts, &ssrc);
+
     } else if (enc_err == ESP_FAIL) {
       bad_encodes++;
       if (bad_encodes >= 5) {

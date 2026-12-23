@@ -52,7 +52,7 @@ esp_err_t open_encoder(int cam_fd, int *enc_fd, uint8_t **h264) {
   ext_ctrls[1].id    = V4L2_CID_MPEG_VIDEO_BITRATE;
   ext_ctrls[1].value = 1000000;
   ext_ctrls[2].id    = V4L2_CID_MPEG_VIDEO_H264_MIN_QP;
-  ext_ctrls[2].value = 28;
+  ext_ctrls[2].value = 30;
   ext_ctrls[3].id    = V4L2_CID_MPEG_VIDEO_H264_MAX_QP;
   ext_ctrls[3].value = 45;
 
