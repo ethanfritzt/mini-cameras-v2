@@ -1,4 +1,5 @@
 #ifndef ENCODER_H
+#define ENCODER_H
 
 #include "esp_err.h"
 

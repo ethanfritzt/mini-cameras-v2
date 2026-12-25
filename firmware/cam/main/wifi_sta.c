@@ -3,10 +3,15 @@
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_timer.h"
 #include "esp_wifi.h"
 #include "esp_wifi_default.h"
 #include "esp_wifi_types_generic.h"
+#include "freertos/idf_additions.h"
+#include "freertos/projdefs.h"
 #include "nvs_flash.h"
+
+#include <stdbool.h>
 
 static const char *TAG = "WIFI";
 
@@ -17,25 +22,78 @@ static EventGroupHandle_t s_wifi_event_group;
 #define WIFI_CONNECTED_BIT BIT0
 #define WIFI_FAIL_BIT BIT1
 
+static const int MAX_NUM_RETRY = 3;
+
+static esp_timer_handle_t s_reconnect_timer;
+
+static void reconnect_timer_cb(void *arg) {
+  esp_wifi_connect();
+}
+
+static void create_reconnect_timer() {
+  const esp_timer_create_args_t args = {.callback = reconnect_timer_cb, .name = "wifi_reconnect"};
+
+  ESP_ERROR_CHECK(esp_timer_create(&args, &s_reconnect_timer));
+}
+
 static void event_handler(void *arg, esp_event_base_t event_base, int32_t event_id,
                           void *event_data) {
+  static int  retry_count   = 0;
+  static bool has_connected = false;
   if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
     esp_wifi_connect();
   } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
-    // lets retry - turn off and on again?
-    // probably not the best soltion long term
-    // but it works
-    ESP_LOGI(TAG, "retrying wifi connection");
-    esp_wifi_stop();
-    esp_wifi_start();
-    esp_wifi_connect();
+    wifi_event_sta_disconnected_t *disc = (wifi_event_sta_disconnected_t *)event_data;
+    ESP_LOGW(TAG, "disconnected reason=%d rssi=%d", disc->reason, disc->rssi);
+    xEventGroupClearBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
+    // if we were connected
+    // just try to connect
+    // else lets retry
+    if (has_connected) {
+      esp_wifi_connect();
+    } else if (retry_count < MAX_NUM_RETRY) {
+      retry_count++;
 
-    xEventGroupSetBits(s_wifi_event_group, WIFI_FAIL_BIT);
+      ESP_LOGI(TAG, "retrying wifi connection, attempt number: %d", retry_count);
+      // reconnect delay
+      esp_err_t err = esp_timer_start_once(s_reconnect_timer, 1000000);
+      if (err == ESP_ERR_INVALID_STATE) {
+        // a reconnect is already scheduled
+      } else if (err != ESP_OK) {
+        ESP_LOGE(TAG, "reconnect timer failed: %s", esp_err_to_name(err));
+        esp_wifi_connect();
+      }
+    } else {
+      // we have exhausted retries
+      // and something is seriously wrong with the wifi
+      xEventGroupSetBits(s_wifi_event_group, WIFI_FAIL_BIT);
+    }
+
   } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
+    // we are connected
+    // make sure to reset retry counter
+    bool reconnect           = has_connected;
+    has_connected            = true;
+    retry_count              = 0;
     ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
     ESP_LOGI(TAG, "got ip:" IPSTR, IP2STR(&event->ip_info.ip));
+    if (reconnect) {
+      ESP_LOGI(TAG, "reconnected rssi=%d", wifi_get_rssi());
+    }
     xEventGroupSetBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
   }
+}
+
+int is_wifi_connected() {
+  return xEventGroupGetBits(s_wifi_event_group) & WIFI_CONNECTED_BIT;
+}
+
+int wifi_get_rssi(void) {
+  wifi_ap_record_t ap;
+  if (esp_wifi_sta_get_ap_info(&ap) != ESP_OK) {
+    return 0;
+  }
+  return ap.rssi;
 }
 
 static esp_err_t init_nvs() {
@@ -48,7 +106,7 @@ static esp_err_t init_nvs() {
   return ret;
 }
 
-void wifi_init_sta() {
+esp_err_t wifi_init_sta() {
   // required to init nvs to use wifi
   ESP_ERROR_CHECK(init_nvs());
 
@@ -85,6 +143,7 @@ void wifi_init_sta() {
   esp_wifi_set_config(WIFI_IF_STA, &wifi_config);
 
   // start wifi
+  create_reconnect_timer();
   ESP_ERROR_CHECK(esp_wifi_start());
 
   /* Waiting until either the connection is established (WIFI_CONNECTED_BIT) or connection failed
@@ -100,9 +159,14 @@ void wifi_init_sta() {
 
     // set wifi power save mode
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
+
+    return ESP_OK;
   } else if (bits & WIFI_FAIL_BIT) {
     ESP_LOGI(TAG, "Failed to connect to ap");
+    return ESP_FAIL;
   } else {
     ESP_LOGE(TAG, "UNEXPECTED EVENT");
   }
+
+  return ESP_FAIL;
 }

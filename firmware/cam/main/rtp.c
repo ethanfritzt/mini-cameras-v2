@@ -1,8 +1,24 @@
 #include "rtp.h"
 
+#include "esp_log.h"
+#include "freertos/idf_additions.h"
+#include "freertos/projdefs.h"
 #include "lwip/sockets.h"
 
+#include <errno.h>
+#include <stdint.h>
 #include <string.h>
+#include <sys/param.h>
+
+static uint32_t rtp_enobufs;
+static uint32_t rtp_fails;
+
+void rtp_interval_stats(uint32_t *enobufs, uint32_t *fails) {
+  *enobufs    = rtp_enobufs;
+  *fails      = rtp_fails;
+  rtp_enobufs = 0;
+  rtp_fails   = 0;
+}
 
 static void write_rtp_header(uint8_t *payload, int marker, uint16_t *seq, uint32_t ts,
                              uint32_t ssrc) {
@@ -26,10 +42,34 @@ static void write_rtp_header(uint8_t *payload, int marker, uint16_t *seq, uint32
   memcpy(payload + 8, &ss, 4);
 }
 
-static void send_nal(uint8_t *data, int len, int sockfd, uint16_t *seq, uint32_t *timestamp,
-                     uint32_t *ssrc, int last_nal) {
+static int send_packet(int sockfd, uint8_t *packet, int len, int flags) {
+  for (int i = 0; i < 3; i++) {
+    int s = send(sockfd, packet, len, 0);
+    if (s == len) {
+      return 0;
+    }
+
+    int err = errno;
+    if (s < 0 && i < 2) {
+      if (err == ENOMEM || err == ENOBUFS) {
+        rtp_enobufs++;
+        vTaskDelay(1);
+        continue;
+      }
+    }
+    rtp_fails++;
+    ESP_LOGE("RTP", "send failed errno=%d %s retries=%d", err, strerror(err), i + 1);
+    return -1;
+  }
+  rtp_fails++;
+  ESP_LOGE("RTP", "send failed after 3 ENOBUFS retries");
+  return -1;
+}
+
+static int send_nal(uint8_t *data, int len, int sockfd, uint16_t *seq, uint32_t *timestamp,
+                    uint32_t *ssrc, int last_nal) {
   if (len <= 0) {
-    return;
+    return -1;
   }
 
   int     MAX_PAYLOAD = 1400;
@@ -45,8 +85,11 @@ static void send_nal(uint8_t *data, int len, int sockfd, uint16_t *seq, uint32_t
     uint8_t packet[len + RTP_HEADER];
     write_rtp_header(packet, last_nal, seq, *timestamp, *ssrc);
     memcpy(packet + RTP_HEADER, data, len);
-    send(sockfd, packet, len + RTP_HEADER, 0);
-    return;
+    int s = send_packet(sockfd, packet, RTP_HEADER + len, 0);
+    if (s < 0) {
+      return -1;
+    }
+    return 0;
   }
 
   // first bit is the header and we skip it to get the body
@@ -82,16 +125,20 @@ static void send_nal(uint8_t *data, int len, int sockfd, uint16_t *seq, uint32_t
 
     memcpy(packet + RTP_HEADER, payload, 2 + payload_size);
     // send data
-    send(sockfd, packet, RTP_HEADER + 2 + payload_size, 0);
+    int s = send_packet(sockfd, packet, RTP_HEADER + 2 + payload_size, 0);
+    if (s < 0) {
+      return -1;
+    }
 
     offset += payload_size;
   }
+  return 0;
 }
 
 // sends h264 data
 // over RTP
-void send_h264(int sockfd, uint8_t *data, int len, uint16_t *seq, uint32_t *timestamp,
-               uint32_t *ssrc) {
+int send_h264(int sockfd, uint8_t *data, int len, uint16_t *seq, uint32_t *timestamp,
+              uint32_t *ssrc) {
 
   int counter   = 0;
   int nal_start = -1;
@@ -105,7 +152,10 @@ void send_h264(int sockfd, uint8_t *data, int len, uint16_t *seq, uint32_t *time
       if (nal_start >= 0) {
         int nal_end = i - counter;
         int nal_len = nal_end - nal_start;
-        send_nal(data + nal_start, nal_len, sockfd, seq, timestamp, ssrc, 0);
+        int s       = send_nal(data + nal_start, nal_len, sockfd, seq, timestamp, ssrc, 0);
+        if (s < 0) {
+          return -1;
+        }
       }
 
       // we have found annex-b
@@ -119,6 +169,10 @@ void send_h264(int sockfd, uint8_t *data, int len, uint16_t *seq, uint32_t *time
     counter = 0;
   }
   if (nal_start >= 0 && nal_start < len) {
-    send_nal(data + nal_start, len - nal_start, sockfd, seq, timestamp, ssrc, 1);
+    int s = send_nal(data + nal_start, len - nal_start, sockfd, seq, timestamp, ssrc, 1);
+    if (s < 0)
+      return -1;
   }
+
+  return 0;
 }

@@ -48,13 +48,13 @@ esp_err_t open_encoder(int cam_fd, int *enc_fd, uint8_t **h264) {
   struct v4l2_ext_control ext_ctrls[4];
   memset(ext_ctrls, 0, sizeof(ext_ctrls));
   ext_ctrls[0].id    = V4L2_CID_MPEG_VIDEO_H264_I_PERIOD;
-  ext_ctrls[0].value = 30;
+  ext_ctrls[0].value = 45;
   ext_ctrls[1].id    = V4L2_CID_MPEG_VIDEO_BITRATE;
-  ext_ctrls[1].value = 1000000;
+  ext_ctrls[1].value = 3000000;
   ext_ctrls[2].id    = V4L2_CID_MPEG_VIDEO_H264_MIN_QP;
-  ext_ctrls[2].value = 30;
+  ext_ctrls[2].value = 25;
   ext_ctrls[3].id    = V4L2_CID_MPEG_VIDEO_H264_MAX_QP;
-  ext_ctrls[3].value = 45;
+  ext_ctrls[3].value = 40;
 
   struct v4l2_ext_controls controls;
   memset(&controls, 0, sizeof(controls));
