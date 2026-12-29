@@ -1,9 +1,6 @@
-#include "cc.h"
 #include "device.h"
-#include "driver/temperature_sensor.h"
 #include "encoder.h"
 #include "esp_err.h"
-#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_random.h"
 #include "esp_system.h"
@@ -29,6 +26,7 @@
 #include <unistd.h>
 
 #define BUFFER_COUNT 4
+#define TX_SLOT_COUNT 3
 
 static const char *TAG = "CAM";
 
@@ -41,30 +39,11 @@ typedef struct {
 
 static QueueHandle_t h264_queue;
 static QueueHandle_t freeq;
-static uint8_t      *tx_buf[3];
+static uint8_t      *tx_buf[TX_SLOT_COUNT];
 
-static volatile uint32_t stat_cap;
-static volatile uint32_t stat_enc;
-static volatile uint32_t stat_sent;
-static volatile uint32_t stat_skip;
-static volatile uint32_t stat_qdrop;
-static volatile uint32_t stat_wifi_drop;
-static volatile uint32_t stat_rtp_fail;
-static volatile uint32_t stat_idr;
-static volatile uint32_t stat_bytes;
-static volatile uint32_t stat_enc_us_sum;
-static volatile uint32_t stat_enc_us_max;
-static volatile uint32_t stat_enc_n;
-static volatile uint32_t stat_send_us_sum;
-static volatile uint32_t stat_send_us_max;
-static volatile uint32_t stat_send_n;
-static volatile uint32_t stat_frame_err;
-
-static temperature_sensor_handle_t tsens;
-static int64_t                     last_skip_log_us;
-static int64_t                     last_qdrop_log_us;
-static int64_t                     last_wifi_drop_log_us;
-static int64_t                     last_rtp_fail_log_us;
+static int64_t last_skip_log_us;
+static int64_t last_wifi_drop_log_us;
+static int64_t last_rtp_fail_log_us;
 
 static int log_once_per_sec(int64_t *last_us) {
   int64_t now = esp_timer_get_time();
@@ -73,89 +52,6 @@ static int log_once_per_sec(int64_t *last_us) {
   }
   *last_us = now;
   return 1;
-}
-
-static int h264_has_idr(const uint8_t *data, int len) {
-  int counter = 0;
-  for (int i = 0; i < len; i++) {
-    if (data[i] == 0) {
-      counter++;
-      continue;
-    }
-    if (data[i] == 1 && counter >= 2 && i + 1 < len && (data[i + 1] & 0x1f) == 5) {
-      return 1;
-    }
-    counter = 0;
-  }
-  return 0;
-}
-
-static void stats_task(void *arg) {
-  (void)arg;
-  uint32_t seconds = 0;
-
-  while (1) {
-    vTaskDelay(pdMS_TO_TICKS(1000));
-    seconds++;
-
-    uint32_t cap       = stat_cap;
-    uint32_t enc       = stat_enc;
-    uint32_t sent      = stat_sent;
-    uint32_t skip      = stat_skip;
-    uint32_t qdrop     = stat_qdrop;
-    uint32_t wifi_drop = stat_wifi_drop;
-    uint32_t rtp_fail  = stat_rtp_fail;
-    uint32_t idr       = stat_idr;
-    uint32_t bytes     = stat_bytes;
-    uint32_t enc_n     = stat_enc_n;
-    uint32_t send_n    = stat_send_n;
-    uint32_t enc_avg   = enc_n ? stat_enc_us_sum / enc_n : 0;
-    uint32_t send_avg  = send_n ? stat_send_us_sum / send_n : 0;
-    uint32_t enc_max   = stat_enc_us_max;
-    uint32_t send_max  = stat_send_us_max;
-    uint32_t enobufs   = 0;
-    uint32_t rtp_pkt   = 0;
-    rtp_interval_stats(&enobufs, &rtp_pkt);
-
-    stat_cap         = 0;
-    stat_enc         = 0;
-    stat_sent        = 0;
-    stat_skip        = 0;
-    stat_qdrop       = 0;
-    stat_wifi_drop   = 0;
-    stat_rtp_fail    = 0;
-    stat_idr         = 0;
-    stat_bytes       = 0;
-    stat_enc_us_sum  = 0;
-    stat_enc_us_max  = 0;
-    stat_enc_n       = 0;
-    stat_send_us_sum = 0;
-    stat_send_us_max = 0;
-    stat_send_n      = 0;
-
-    float temp = -1.0f;
-    if (tsens != NULL) {
-      temperature_sensor_get_celsius(tsens, &temp);
-    }
-
-    unsigned qdepth = h264_queue ? (unsigned)uxQueueMessagesWaiting(h264_queue) : 0;
-    ESP_LOGI("STAT",
-             "t=%lus cap=%lu enc=%lu sent=%lu skip=%lu qdrop=%lu wifi_drop=%lu rtp_fail=%lu "
-             "enobufs=%lu rtp_pkt=%lu",
-             (unsigned long)seconds, (unsigned long)cap, (unsigned long)enc, (unsigned long)sent,
-             (unsigned long)skip, (unsigned long)qdrop, (unsigned long)wifi_drop,
-             (unsigned long)rtp_fail, (unsigned long)enobufs, (unsigned long)rtp_pkt);
-    ESP_LOGI("STAT", "enc_us=%lu/%lu send_us=%lu/%lu kbps=%lu idr=%lu q=%u/3 rssi=%d",
-             (unsigned long)enc_avg, (unsigned long)enc_max, (unsigned long)send_avg,
-             (unsigned long)send_max, (unsigned long)(bytes * 8 / 1000), (unsigned long)idr, qdepth,
-             wifi_get_rssi());
-    ESP_LOGI("STAT", "heap_int=%u/%u heap_psram=%u/%u temp=%.1f wifi=%d frame_err=%lu",
-             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
-             (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
-             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
-             (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM), temp, is_wifi_connected(),
-             (unsigned long)stat_frame_err);
-  }
 }
 
 static void send_tx(void *arg) {
@@ -167,28 +63,11 @@ static void send_tx(void *arg) {
     h264_data h264;
     xQueueReceive(h264_queue, &h264, portMAX_DELAY);
     if (is_wifi_connected()) {
-      int64_t send_start = esp_timer_get_time();
-      int     send_err   = send_h264(sockfd, h264.data, h264.len, &seq, &h264.ts, &ssrc);
-      uint32_t send_us   = (uint32_t)(esp_timer_get_time() - send_start);
-      stat_send_us_sum += send_us;
-      stat_send_n++;
-      if (send_us > stat_send_us_max) {
-        stat_send_us_max = send_us;
-      }
-      if (send_err == 0) {
-        stat_sent++;
-        stat_bytes += (uint32_t)h264.len;
-        if (h264_has_idr(h264.data, h264.len)) {
-          stat_idr++;
-        }
-      } else {
-        stat_rtp_fail++;
-        if (log_once_per_sec(&last_rtp_fail_log_us)) {
-          ESP_LOGE("RTP", "send_h264 failed len=%d", h264.len);
-        }
+      if (send_h264(sockfd, h264.data, h264.len, &seq, h264.ts, ssrc) != 0 &&
+          log_once_per_sec(&last_rtp_fail_log_us)) {
+        ESP_LOGE("RTP", "send_h264 failed len=%d", h264.len);
       }
     } else {
-      stat_wifi_drop++;
       if (log_once_per_sec(&last_wifi_drop_log_us)) {
         ESP_LOGW(TAG, "wifi down, drop encoded frame len=%d", h264.len);
       }
@@ -215,14 +94,6 @@ static esp_err_t set_fmt(int fd) {
   fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_YUV420;
   if (ioctl(fd, VIDIOC_S_FMT, &fmt) != 0) {
     ESP_LOGE(TAG, "failed to set format: %s (%d)", strerror(errno), errno);
-    return ESP_FAIL;
-  }
-
-  // if the change didn't take
-  if (fmt.fmt.pix.pixelformat != V4L2_PIX_FMT_YUV420) {
-    uint32_t pix = fmt.fmt.pix.pixelformat;
-    ESP_LOGE(TAG, "driver kept format %c%c%c%c", (char)(pix & 0xff), (char)((pix >> 8) & 0xff),
-             (char)((pix >> 16) & 0xff), (char)((pix >> 24) & 0xff));
     return ESP_FAIL;
   }
 
@@ -277,7 +148,7 @@ static esp_err_t setup_capture_buffers(int fd, uint8_t *buffer[BUFFER_COUNT]) {
     // map this buffer's driver memory into our address space
     buffer[i] =
         (uint8_t *)mmap(NULL, buf.length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, buf.m.offset);
-    if (buffer[i] == MAP_FAILED) {
+    if (buffer[i] == NULL || buffer[i] == MAP_FAILED) {
       ESP_LOGE(TAG, "failed to mmap buffer %d: %s (%d)", i, strerror(errno), errno);
       return ESP_FAIL;
     }
@@ -294,11 +165,13 @@ static esp_err_t setup_capture_buffers(int fd, uint8_t *buffer[BUFFER_COUNT]) {
 
 static esp_err_t capture_stream(int fd, uint8_t *buffer[BUFFER_COUNT]) {
   // create queue that will send h.264 over the wire
-  h264_queue = xQueueCreate(3, sizeof(h264_data));
-  freeq      = xQueueCreate(3, sizeof(int));
+  h264_queue = xQueueCreate(TX_SLOT_COUNT, sizeof(h264_data));
+  freeq      = xQueueCreate(TX_SLOT_COUNT, sizeof(int));
+  if (h264_queue == NULL || freeq == NULL) {
+    ESP_LOGE(TAG, "failed to create queues");
+    return ESP_FAIL;
+  }
 
-  uint16_t seq       = esp_random();
-  uint32_t ssrc      = esp_random();
   uint32_t ts_offset = (uint16_t)esp_random();
 
   // open socket to send video data
@@ -319,7 +192,7 @@ static esp_err_t capture_stream(int fd, uint8_t *buffer[BUFFER_COUNT]) {
   int err      = connect(sockfd, (struct sockaddr *)&s, sizeof(s));
 
   if (err < 0) {
-    ESP_LOGE("SOCK", "failed to connect to sta through socket, with error code %d", strerror(err));
+    ESP_LOGE("SOCK", "failed to connect socket: %s (%d)", strerror(errno), errno);
     close(sockfd);
     return ESP_FAIL;
   }
@@ -335,7 +208,8 @@ static esp_err_t capture_stream(int fd, uint8_t *buffer[BUFFER_COUNT]) {
   // now open the h.264 encoder and point it at this same frame size
   int      enc_fd;
   uint8_t *h264 = NULL;
-  if (open_encoder(fd, &enc_fd, &h264) != ESP_OK) {
+  uint32_t h264_cap;
+  if (open_encoder(fd, &enc_fd, &h264, &h264_cap) != ESP_OK) {
     ioctl(fd, VIDIOC_STREAMOFF, &type);
     return ESP_FAIL;
   }
@@ -358,30 +232,23 @@ static esp_err_t capture_stream(int fd, uint8_t *buffer[BUFFER_COUNT]) {
     return ESP_FAIL;
   }
 
-  struct v4l2_buffer enc_out_buf;
-  memset(&enc_out_buf, 0, sizeof(enc_out_buf));
-  enc_out_buf.index  = 0;
-  enc_out_buf.type   = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-  enc_out_buf.memory = V4L2_MEMORY_MMAP;
-  if (ioctl(enc_fd, VIDIOC_QUERYBUF, &enc_out_buf) != 0) {
-    ESP_LOGE(TAG, "failed to query encoder output buffer: %s (%d)", strerror(errno), errno);
-    return ESP_FAIL;
-  }
-
-  for (int slot = 0; slot < 3; slot++) {
-    tx_buf[slot] = malloc(enc_out_buf.length);
+  for (int slot = 0; slot < TX_SLOT_COUNT; slot++) {
+    tx_buf[slot] = malloc(h264_cap);
     if (tx_buf[slot] == NULL) {
       ESP_LOGE(TAG, "failed to allocate tx buffer %d", slot);
-      return ESP_FAIL;
+      goto stop;
     }
     xQueueSend(freeq, &slot, 0);
   }
 
-  xTaskCreatePinnedToCore(send_tx, "send_tx", 8196, (void *)(intptr_t)sockfd, 5, NULL, 1);
-  xTaskCreate(stats_task, "stats", 4096, NULL, 3, NULL);
+  if (xTaskCreatePinnedToCore(send_tx, "send_tx", 8192, (void *)(intptr_t)sockfd, 5, NULL, 1) !=
+      pdPASS) {
+    ESP_LOGE(TAG, "failed to start send task");
+    goto stop;
+  }
+
   // capture loop
   // grab a filled buffer, encode it, then give it back to be filled again
-  uint32_t frames      = 0;
   uint32_t bad_encodes = 0;
   while (1) {
     struct v4l2_buffer buf;
@@ -399,7 +266,6 @@ static esp_err_t capture_stream(int fd, uint8_t *buffer[BUFFER_COUNT]) {
       break;
     }
     capture_us = esp_timer_get_time();
-    stat_cap++;
 
     if (buf.index >= BUFFER_COUNT) {
       ESP_LOGE(TAG, "unexpected buffer index %lu", (unsigned long)buf.index);
@@ -415,26 +281,13 @@ static esp_err_t capture_stream(int fd, uint8_t *buffer[BUFFER_COUNT]) {
       if (xQueueReceive(freeq, &slot, 0) != pdTRUE) {
         // send side is full. skip this capture before the encoder sees it.
         have_frame = 0;
-        stat_skip++;
         if (log_once_per_sec(&last_skip_log_us)) {
           ESP_LOGW(TAG, "skip capture, send queue full");
         }
       } else {
-        frames++;
-        int64_t enc_start = esp_timer_get_time();
-        enc_err           = encode_frame(enc_fd, buffer[buf.index], buf.bytesused, h264, &h264_size);
-        uint32_t enc_us   = (uint32_t)(esp_timer_get_time() - enc_start);
-        stat_enc_us_sum += enc_us;
-        stat_enc_n++;
-        if (enc_us > stat_enc_us_max) {
-          stat_enc_us_max = enc_us;
-        }
-        if (enc_err == ESP_OK) {
-          stat_enc++;
-        }
+        enc_err = encode_frame(enc_fd, buffer[buf.index], buf.bytesused, h264, &h264_size);
       }
     } else if (buf.flags & V4L2_BUF_FLAG_ERROR) {
-      stat_frame_err++;
       ESP_LOGW(TAG, "frame error on buf %lu, skipping", (unsigned long)buf.index);
     }
 
@@ -464,13 +317,8 @@ static esp_err_t capture_stream(int fd, uint8_t *buffer[BUFFER_COUNT]) {
           .len  = h264_size,
           .ts   = frame_ts,
       };
-      if (xQueueSend(h264_queue, &h264_payload, 0) != pdTRUE) {
-        stat_qdrop++;
-        if (log_once_per_sec(&last_qdrop_log_us)) {
-          ESP_LOGW(TAG, "drop encoded frame, h264_queue full len=%lu", (unsigned long)h264_size);
-        }
-        xQueueSend(freeq, &slot, 0);
-      }
+      // cannot fill up: the queue is as deep as the slot pool
+      xQueueSend(h264_queue, &h264_payload, 0);
     } else if (enc_err == ESP_FAIL) {
       xQueueSend(freeq, &slot, 0);
       bad_encodes++;
@@ -484,6 +332,7 @@ static esp_err_t capture_stream(int fd, uint8_t *buffer[BUFFER_COUNT]) {
     }
   }
 
+stop:
   // close() does not stop the sensor or the CSI controller
   if (ioctl(fd, VIDIOC_STREAMOFF, &type) != 0) {
     ESP_LOGE(TAG, "failed to stop stream: %s (%d)", strerror(errno), errno);
@@ -497,19 +346,10 @@ static esp_err_t capture_stream(int fd, uint8_t *buffer[BUFFER_COUNT]) {
 
   close(enc_fd);
 
-  return ESP_OK;
+  return ESP_FAIL;
 }
 
 void app_main(void) {
-  temperature_sensor_config_t tsens_cfg = TEMPERATURE_SENSOR_CONFIG_DEFAULT(-10, 80);
-  if (temperature_sensor_install(&tsens_cfg, &tsens) == ESP_OK &&
-      temperature_sensor_enable(tsens) == ESP_OK) {
-    ESP_LOGI(TAG, "temperature sensor ready");
-  } else {
-    tsens = NULL;
-    ESP_LOGW(TAG, "temperature sensor unavailable");
-  }
-
   esp_err_t ret = wifi_init_sta();
 
   if (ret != ESP_OK) {

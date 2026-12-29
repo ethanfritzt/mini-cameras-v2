@@ -8,7 +8,7 @@
 
 static const char *TAG = "ENC";
 
-esp_err_t open_encoder(int cam_fd, int *enc_fd, uint8_t **h264) {
+esp_err_t open_encoder(int cam_fd, int *enc_fd, uint8_t **h264, uint32_t *h264_cap) {
   struct v4l2_format     cam_fmt;
   struct v4l2_streamparm cam_parm;
 
@@ -44,7 +44,7 @@ esp_err_t open_encoder(int cam_fd, int *enc_fd, uint8_t **h264) {
     return ESP_FAIL;
   }
 
-  // one keyframe a second at 30fps, about 1 Mbit, qp held in a usable range
+  // one keyframe every 45 frames (1s at 45fps), about 3 Mbit, qp held in a usable range
   struct v4l2_ext_control ext_ctrls[4];
   memset(ext_ctrls, 0, sizeof(ext_ctrls));
   ext_ctrls[0].id    = V4L2_CID_MPEG_VIDEO_H264_I_PERIOD;
@@ -91,13 +91,6 @@ esp_err_t open_encoder(int cam_fd, int *enc_fd, uint8_t **h264) {
     close(*enc_fd);
     return ESP_FAIL;
   }
-  if (fmt.fmt.pix.pixelformat != V4L2_PIX_FMT_YUV420) {
-    uint32_t pix = fmt.fmt.pix.pixelformat;
-    ESP_LOGE(TAG, "encoder kept input format %c%c%c%c", (char)(pix & 0xff),
-             (char)((pix >> 8) & 0xff), (char)((pix >> 16) & 0xff), (char)((pix >> 24) & 0xff));
-    close(*enc_fd);
-    return ESP_FAIL;
-  }
 
   // we pass the camera's mmap buffer in directly
   struct v4l2_requestbuffers req;
@@ -119,13 +112,6 @@ esp_err_t open_encoder(int cam_fd, int *enc_fd, uint8_t **h264) {
   fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_H264;
   if (ioctl(*enc_fd, VIDIOC_S_FMT, &fmt) != 0) {
     ESP_LOGE(TAG, "failed to set encoder output format: %s (%d)", strerror(errno), errno);
-    close(*enc_fd);
-    return ESP_FAIL;
-  }
-  if (fmt.fmt.pix.pixelformat != V4L2_PIX_FMT_H264) {
-    uint32_t pix = fmt.fmt.pix.pixelformat;
-    ESP_LOGE(TAG, "encoder kept output format %c%c%c%c", (char)(pix & 0xff),
-             (char)((pix >> 8) & 0xff), (char)((pix >> 16) & 0xff), (char)((pix >> 24) & 0xff));
     close(*enc_fd);
     return ESP_FAIL;
   }
@@ -154,7 +140,7 @@ esp_err_t open_encoder(int cam_fd, int *enc_fd, uint8_t **h264) {
   // map the bitstream buffer into our address space
   *h264 =
       (uint8_t *)mmap(NULL, buf.length, PROT_READ | PROT_WRITE, MAP_SHARED, *enc_fd, buf.m.offset);
-  if (*h264 == MAP_FAILED) {
+  if (*h264 == NULL || *h264 == MAP_FAILED) {
     ESP_LOGE(TAG, "failed to mmap encoder output: %s (%d)", strerror(errno), errno);
     close(*enc_fd);
     return ESP_FAIL;
@@ -167,6 +153,7 @@ esp_err_t open_encoder(int cam_fd, int *enc_fd, uint8_t **h264) {
     return ESP_FAIL;
   }
 
+  *h264_cap = buf.length;
   return ESP_OK;
 }
 
