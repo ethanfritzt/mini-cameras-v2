@@ -270,6 +270,6 @@ direct_dependencies:
 - espressif/esp_video
 - espressif/esp_wifi_remote
 - idf
-manifest_hash: 285161164ad3ef2f860cf4b03f1e17f6ad09ecfd2bddb36e7f13f6955cae976a
+manifest_hash: 204c608f6e8b8977085d09dc2af2d9e1b620866de50f0a47b39df415024ed686
 target: esp32p4
 version: 2.0.0
