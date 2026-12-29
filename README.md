@@ -21,7 +21,7 @@ There were a lot of constraints that I will list here:
 
 1. Pi zero's kept crashing after about an hour or two of being up
 
-Temporary solution: heatskinks.
+Temporary solution: heat sinks.
 
 I tried to lighten the load of the pi, and looking back im sure there was a lighter OS i could have ran
 or I could have removed a lot of services I didn't need and come away with a bare bones piOS. The heat sinks
@@ -34,8 +34,8 @@ else the cameras would just crash and be unrecoverable until a reboot.
 
 3. Size limitations
 
-I was limited by the baord size of the pi and my enclosure represents that. I am sure I could have created a more
-creative and complciated design to make it more compact, but no way is a pi zero fitting in a production line camera encolsure.
+I was limited by the board size of the pi and my enclosure represents that. I am sure I could have created a more
+creative and complicated design to make it more compact, but no way is a pi zero fitting in a production line camera enclosure.
 
 The direction we are moving to, is building our own board, and writing the
 firmware ourselves. So a little closer to my relevant experience from a work project.
