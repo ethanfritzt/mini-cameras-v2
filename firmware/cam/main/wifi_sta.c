@@ -27,13 +27,25 @@ static const int MAX_NUM_RETRY = 3;
 static esp_timer_handle_t s_reconnect_timer;
 
 static void reconnect_timer_cb(void *arg) {
-  esp_wifi_connect();
+  esp_err_t err = esp_wifi_connect();
+  if (err != ESP_OK) {
+    ESP_LOGW(TAG, "reconnect failed: %s", esp_err_to_name(err));
+    esp_timer_start_once(s_reconnect_timer, 1000000);
+  }
 }
 
 static void create_reconnect_timer() {
   const esp_timer_create_args_t args = {.callback = reconnect_timer_cb, .name = "wifi_reconnect"};
 
   ESP_ERROR_CHECK(esp_timer_create(&args, &s_reconnect_timer));
+}
+
+static int wifi_get_rssi(void) {
+  wifi_ap_record_t ap;
+  if (esp_wifi_sta_get_ap_info(&ap) != ESP_OK) {
+    return 0;
+  }
+  return ap.rssi;
 }
 
 static void event_handler(void *arg, esp_event_base_t event_base, int32_t event_id,
@@ -46,12 +58,9 @@ static void event_handler(void *arg, esp_event_base_t event_base, int32_t event_
     wifi_event_sta_disconnected_t *disc = (wifi_event_sta_disconnected_t *)event_data;
     ESP_LOGW(TAG, "disconnected reason=%d rssi=%d", disc->reason, disc->rssi);
     xEventGroupClearBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
-    // if we were connected
-    // just try to connect
-    // else lets retry
-    if (has_connected) {
-      esp_wifi_connect();
-    } else if (retry_count < MAX_NUM_RETRY) {
+    // keep retrying forever if we were connected before
+    // otherwise give up after MAX_NUM_RETRY
+    if (has_connected || retry_count < MAX_NUM_RETRY) {
       retry_count++;
 
       ESP_LOGI(TAG, "retrying wifi connection, attempt number: %d", retry_count);
@@ -88,14 +97,6 @@ int is_wifi_connected() {
   return xEventGroupGetBits(s_wifi_event_group) & WIFI_CONNECTED_BIT;
 }
 
-int wifi_get_rssi(void) {
-  wifi_ap_record_t ap;
-  if (esp_wifi_sta_get_ap_info(&ap) != ESP_OK) {
-    return 0;
-  }
-  return ap.rssi;
-}
-
 static esp_err_t init_nvs() {
   esp_err_t ret = nvs_flash_init();
   if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -125,7 +126,7 @@ esp_err_t wifi_init_sta() {
   wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
   ESP_ERROR_CHECK(esp_wifi_init(&cfg));
 
-  // once the stream is set up connect to wifi
+  // credentials come from menuconfig
   wifi_config_t wifi_config = {
       .sta = {.ssid = CONFIG_ESP_WIFI_SSID, .password = CONFIG_ESP_WIFI_PASS}};
 
@@ -137,10 +138,10 @@ esp_err_t wifi_init_sta() {
   ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &event_handler,
                                                       NULL, &instance_got_ip));
   // set the mode to station
-  esp_wifi_set_mode(WIFI_MODE_STA);
+  ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
 
   // set wifi config
-  esp_wifi_set_config(WIFI_IF_STA, &wifi_config);
+  ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
 
   // start wifi
   create_reconnect_timer();

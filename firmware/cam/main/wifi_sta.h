@@ -5,6 +5,5 @@
 
 esp_err_t wifi_init_sta(void);
 int       is_wifi_connected(void);
-int       wifi_get_rssi(void);
 
 #endif
